@@ -1,10 +1,20 @@
 # AD2KiCad 工程整理包（Windows）
 
+v7 优先从原始 Altium 库生成工程实际引用的符号和封装。[v7 发布说明](RELEASE-NOTES-20261209.zh-CN.md)
+
 1. **安装完整 KiCad**：自行安装 Windows 版 KiCad 9 或 10，保留自带 Python 和标准封装库。
-2. **解压并准备副本**：完整解压 `AD2KiCad_Setup_20260929_v3_wizard.zip` 到可写目录，准备已经从 Altium 导入 KiCad 的工程副本，关闭打开该副本的 KiCad 窗口。
+2. 完整解压 `AD2KiCad_Setup_20261209_v7.zip` 到可写目录，准备已经从 Altium 导入 KiCad 的工程副本，关闭打开该副本的 KiCad 窗口。
 3. **双击并按中文向导操作**：运行 `Setup-AD2KiCad.cmd`，选择自己的 `kicad-cli.exe`、工程副本和库名；检查向导中的程序及配置目录，按需要修改后开始配置。缺少的 Node.js、源码和依赖由流程处理。
 
-本包用于整理**已经从 Altium 导入 KiCad** 的工程，并配置当前用户的 Node.js/npm、kicad-happy、KiCAD MCP 和 EasyKiConverter。健康安装会复用。无需提前安装 Git 或 Node.js；首次安装或修复需要联网。工具包不包含工程或第三方软件二进制。操作前请阅读下方输入限制；本轮验收状态见 `RELEASE-NOTES-20260929-node-wizard.zh-CN.md`。
+本包用于整理**已经从 Altium 导入 KiCad** 的工程，并配置当前用户的 Node.js/npm、kicad-happy、KiCAD MCP 和 EasyKiConverter。健康安装会复用。无需提前安装 Git 或 Node.js。首次安装或修复需要联网。工具包不包含工程或第三方软件二进制。操作前请阅读下方输入限制。
+
+## 升级已由旧版整理的工程
+
+复制整个工程，包括 `_ad2kicad_work` 中的原始输入快照。关闭 KiCad，从 v7 工具目录运行 `Setup-AD2KiCad.cmd`，选择该副本和原库名，执行正常配置。仅验证模式用于检查工程，升级需执行正常配置。
+
+升级会检查受管文件与上次记录的哈希。如果提示文件已修改，请保留含有人工修改的副本，从未修改的备份升级，再合并所需改动。如果原始快照缺失，可恢复完整备份，或使用首次从 Altium 导入的平铺工程重新整理。
+
+完成后可在 KiCad 的符号编辑器打开工程库，或从原理图上的器件跳转到对应的库符号。只有一种定义的符号沿用原名，同名的不同定义使用可读的变体名。
 
 ## 接收方准备
 
@@ -16,7 +26,11 @@
 
 首次整理要求文件平铺在工程根目录：恰有一个 `.kicad_pro`、一个 `.kicad_pcb`，以及与项目同名的主 `.kicad_sch`。其余原理图也须在根目录，可以是子图，也可以是 `.kicad_pro` 中明确登记的独立顶层。程序保留各独立顶层，不将它们强制拼接成一个电路。
 
-原理图实例须有可提取的内嵌符号定义；物理器件位号须能与 PCB 对应，多单元符号共享同一物理位号。现有输入限制包括：多个 PCB、原理图预先分散在子目录、继承符号、缺失或循环子图、未登记的孤立图、不同独立顶层共用同一子图、重复或无法匹配的物理位号。遇到这些情况会保留诊断现场，本包不承诺兼容所有 AD 导入结果。
+程序自动读取工程根目录、Lib、Libs、Library、Libraries 子目录及工程库表登记的本地原库。向导也可选择单独的 AD 原库目录，命令行参数为 `-SourceLibraryDir`。支持独立的 `.SchLib`、`.PcbLib`。每个实际引用的原库封装输出一份，板上局部焊盘修改保存在对应实例中。没有原始封装库时，程序按工程登记的导入缓存和现有 PCB 定义回退。
+
+符号按原库条目和放置兼容性复用。每个位号保存自己的值、封装及属性。源定义与已放置图形或引脚不能可靠对应时，程序保留图内定义，并在 `AD2KICAD_MAPPING.json` 的 `symbols` 中记录原因。`footprint_library_sources` 记录板上封装的原库条目、源文件校验值及局部差异。
+
+原理图上的多个器件共用位号、板上只有一个同位号封装时，程序根据 PCB 原有的 `sheetfile` 和原始网表中的符号 UUID 确认所属器件。其余同位号器件按各自原理图中指定的封装取库。原图文件不足以区分多个器件时，程序保留诊断并停止。板上的重复位号如果被原理图引用，也会报告歧义。其他输入限制包括多个 PCB、原理图预先分散在子目录、继承符号、缺失或循环子图、未登记的孤立图，以及不同独立顶层共用同一子图。
 
 所有独立顶层原理图均保留在工程根目录；只有真实的层级子图进入 `00_sheet`，该目录仅含 `.kicad_sch`，没有层级子图时可为空。`.kicad_pro` 保留全部顶层入口，`top_level_sheets` 的 `filename` 使用纯文件名，不含目录分量，并修正所属顶层 UUID。每个顶层分别导出网表并执行 ERC；验证上下文和报告位于审计目录。`01_Lib` 中各有一个活动 `.kicad_sym`、`.pretty` 和 `.3dmodels`；旧库及必要变体备份放在 `01_Lib/AD_lib_bak`。
 
@@ -85,6 +99,8 @@ EasyKiConverter 用于从 LCSC/EasyEDA 元件资料生成 KiCad 库，可作为�
 
 本次运行退出成功后，检查 `_ad2kicad_work/AD2KICAD_SETUP_RUN.json` 的 `passed`，以及 `_ad2kicad_work/AD2KICAD_REPORT.json` 的 `verified`、`native_board_validation`、`top_level_sheets`、`circuit_counts`。从工程根目录解析报告的 `run_directory`，查看其中 `audit/native-board.json`、`audit/native-board.log` 和 `audit/native-project/session_report.json`；确认 PCB 连同同名项目成功加载，且 `top_level_results` 覆盖全部顶层。同一工作目录下的 `AD2KICAD_MAPPING.json` 记录器件映射，`AD2KICAD_MISSING_3D.json` 记录待补模型。原有电气 ERC 问题不由整理脚本修复；通过的含义是库映射错误消除且电路和 PCB 数据保持，并非电气设计已无错误。
 
+还应检查报告中的 `library_only_schematic_instances`（仅修复封装库引用的原理图实例）、`unmatched_pcb_instances`（没有原理图同名位号的 PCB 实例）和 `duplicate_pcb_references`（重复 PCB 位号及实体 UUID）。这些记录供人工核对位号关联。CS580 输入已有的 6 对网络差异不在本次兼容修复范围内，不能因整理完成就视为已经修复。
+
 完成后可打开根目录 `.kicad_pro` 检查工程。重新运行可复验已整理结果；受管文件若有未记录的人工修改，程序会拒绝覆盖。
 
 ## 常见失败怎么办
@@ -95,8 +111,8 @@ EasyKiConverter 用于从 LCSC/EasyEDA 元件资料生成 KiCad 库，可作为�
 - **安装了 MCP 但当前会话看不到工具**：重载 MCP 连接或重启 Codex，核对实际 Codex 根目录；安装探针通过不表示当前会话已经热加载。
 - **工程验证失败或超时**：保留工程及 `_ad2kicad_work`，根据对应日志诊断；不要忽略校验、删掉快照或覆盖人工修改继续发布。
 
-本轮 Node.js、六目录中文向导及缺少 Git 的安装路径，具体实证、计时与未验证范围以 `RELEASE-NOTES-20260929-node-wizard.zh-CN.md` 为准。此前的中文空格四目录安装、28 项分发回归、MCP 2.8.2 工具数等均为旧 easyki 版本的历史记录，见 `RELEASE-NOTES-20260929-easyki.zh-CN.md`，不能替代本轮验收。clean-root 的报告迁移及恢复证据见 `RELEASE-NOTES-20260929-clean-root.zh-CN.md`，此前故障修复证据见 `RELEASE-NOTES-20260929.zh-CN.md`。
+v5 位号及封装映射兼容修复的实测与边界见 `RELEASE-NOTES-20261024.zh-CN.md`。Node.js、六目录中文向导及缺少 Git 的安装路径沿用 v3；其历史实证、计时与未验证范围见 `RELEASE-NOTES-20260929-node-wizard.zh-CN.md`。此前的中文空格四目录安装、28 项分发回归、MCP 2.8.2 工具数等均为旧 easyki 版本的历史记录，见 `RELEASE-NOTES-20260929-easyki.zh-CN.md`，不能替代本轮验收。clean-root 的报告迁移及恢复证据见 `RELEASE-NOTES-20260929-clean-root.zh-CN.md`，此前故障修复证据见 `RELEASE-NOTES-20260929.zh-CN.md`。
 
-本版分发名称为 `AD2KiCad_Setup_20260929_v3_wizard.zip`，配套 `.zip.sha256.txt`。ZIP 内 `DISTRIBUTION-SHA256.json` 列出工具文件 SHA-256；实际文件数、发布校验结果和整体 SHA-256 以本轮发布说明及配套文件为准，旧版 30 文件数量不适用于本版。本包只含工具和说明，不含设计工程、运行缓存、本机路径记录、个人 Codex 配置、令牌或第三方软件二进制。请完整解压并使用新工具文件夹，避免混用新旧模块。
+分发包 `AD2KiCad_Setup_20261209_v7.zip` 的整体 SHA-256 记录在同目录的 `.zip.sha256.txt`，包内 `DISTRIBUTION-SHA256.json` 列出每个工具文件的字节数和 SHA-256。本包只含工具和说明，不含设计工程、运行缓存、本机路径记录、个人 Codex 配置、令牌或第三方软件二进制。请完整解压至新工具目录，再从该目录启动。
 
 本机隔离目录或剥离 PATH 的验收不等于接收方另一台全新电脑的完整冷装；使用 stub 的对话框测试也不等于真人点选。EasyKiConverter 是否完成实际配置加载应读取本次 `config_smoke`；跳过的探针不能算通过。工具安装和 CLI 验证不表示已经完成 GUI 操作、联网器件转换或电气设计审查。本包不包含工程数据，接收方须另行提供符合范围的工程副本。第三方项目包括 kicad-happy、KiCAD-MCP-Server、EasyKiConverter 和 Node.js，其许可与运行要求以对应项目为准。

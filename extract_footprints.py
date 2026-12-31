@@ -88,11 +88,11 @@ def canonical(node, root=False):
     if tag == 'fp_text' and len(node) > 1 and node[1] in ('reference', 'value'):
         return None
     result = [tag]
-    for index, child in enumerate(node[1:], 1):
+    for index, item in enumerate(node[1:], 1):
         if root and index == 1:
             result.append('"FOOTPRINT"')
             continue
-        normalized = canonical(child)
+        normalized = canonical(item)
         if normalized is not None:
             result.append(normalized)
     # Line direction has no geometric significance. Native rotation/flipping
@@ -111,6 +111,18 @@ def canonical(node, root=False):
         if center is not None and end is not None:
             radius2 = sum((Decimal(end[i]) - Decimal(center[i])) ** 2 for i in (1, 2))
             end[:] = ['radius_squared', format(radius2.normalize(), 'f')]
+    # Altium can repeat the first vertex to close a zone outline. KiCad
+    # closes it implicitly on reload. Compare the same ring without changing
+    # the saved footprint, any interior point, or non-zone drawing paths.
+    if tag == 'zone':
+        for polygon in result[1:]:
+            if not isinstance(polygon, list) or not polygon or polygon[0] != 'polygon':
+                continue
+            points = child(polygon, 'pts')
+            if (points and len(points) >= 5 and points[1] == points[-1]
+                    and isinstance(points[1], list) and len(points[1]) == 3
+                    and points[1][0] == 'xy'):
+                points.pop()
     # Independent drawings/pads can be in different source order. Sorting
     # footprint children is safe; point sequences inside a polygon stay ordered.
     if root:
@@ -127,20 +139,25 @@ def tree_digest(tree):
     return sha256(json.dumps(tree, ensure_ascii=False, separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
-def functional_tree(tree):
-    """Keep pads, numbering, drills, padstacks and all non-silkscreen data.
+def _signed_zero_key(node):
+    """KiCad serializes some numeric geometry coordinates as negative zero."""
+    if not isinstance(node, list) or not node:
+        return node
+    if node[0] in ('at', 'start', 'mid', 'end', 'xy', 'center', 'xyz', 'size', 'offset'):
+        return [node[0]] + [('0' if isinstance(item, str) and re.fullmatch(r'-?0(?:\.0+)?', item)
+                             else _signed_zero_key(item)) for item in node[1:]]
+    return [_signed_zero_key(item) for item in node]
 
-    The original board retains instance-specific silkscreen. Its variants are
-    archived individually; only the reusable library uses a representative.
-    No pad, copper, mask, paste, courtyard, fab, zone or model data is omitted.
-    """
+
+def functional_tree(tree):
+    """Compare exact non-silkscreen geometry, canonicalizing signed zero."""
     result = tree[:2]
     for child in tree[2:]:
         layer = next((x[1] for x in child if isinstance(x, list) and x[0] == 'layer'), None) if isinstance(child, list) else None
         if isinstance(child, list) and child[0].startswith('fp_') and layer in ('"F.SilkS"', '"B.SilkS"'):
             continue
-        result.append(child)
-    return result
+        result.append(_signed_zero_key(child))
+    return result[:2] + sorted(result[2:], key=repr)
 
 
 def child(node, tag):
@@ -167,7 +184,7 @@ def without_numbers(items):
 def variant_suffix(primary, alternate, reference):
     """Name real pad differences in readable engineering terms."""
     a, b = pads(primary), pads(alternate)
-    if len(a) == len(b) and without_numbers(a) == without_numbers(b):
+    if sorted(a, key=repr) != sorted(b, key=repr) and len(a) == len(b) and without_numbers(a) == without_numbers(b):
         return 'ReversedPins' if len(a) == 2 else 'AlternatePinNumbers'
     if any(child(x, 'padstack') is not None for x in b) and not any(child(x, 'padstack') is not None for x in a):
         return 'LayerPadstack'
@@ -459,7 +476,7 @@ def _extract(pcb, output_root, nickname='AD2Kicad', project_root=None, kicad_cli
                     'footprint_name': name, 'representative_reference': selected['reference'],
                     'instance_count': len(rows), 'variant_count': len(full_variants),
                     'archive_files': list(archive_paths.values()),
-                    'policy': 'Only silkscreen differs; PCB graphics remain unchanged. Library uses most frequent variant, then natural reference order.',
+                    'policy': 'Silkscreen or the spelling of numeric zero differs. All board instances retain exact geometry.',
                 })
             for row in rows:
                 record = {key: value for key, value in row.items() if not key.startswith('_')}
@@ -506,7 +523,7 @@ def _extract(pcb, output_root, nickname='AD2Kicad', project_root=None, kicad_cli
         'missing_model_count': len({row['uuid'] for row in missing}),
         'missing_model_reference_count': sum(row.get('status') == 'missing' for row in missing),
         'model_limitation': 'Real source model bytes were copied and deduplicated. Missing models were not fabricated; unresolved references remain unchanged.',
-        'normalization': 'Native duplicate, front side, zero position/orientation; identity metadata excluded; exact circle radius and reversed straight-line direction normalized. Original names retained; distinct pads/numbering/padstacks use readable variant names. Only silkscreen differences share a library representative.',
+        'normalization': 'Without a source library, compare front-side zero-orientation footprints by original ID and exact non-silkscreen geometry, normalizing signed zero. Preserve full precision in every saved footprint.',
         'naming_policy': 'Original footprint names without hash suffix; meaningful pad variants retained; anonymous pads named by pad number/type/size/drill/mask.',
         'named_source_family_count': sum(bool(name) for name in by_original),
         'true_pad_variants': true_variants,
@@ -523,7 +540,7 @@ def _extract(pcb, output_root, nickname='AD2Kicad', project_root=None, kicad_cli
                      'representative_and_archived_geometry_roundtrip': True,
                      'model_asset_checksums_and_native_paths': True,
                      'model_transforms_unchanged_by_asset_relocation': True,
-                     'all_instance_pad_numbering_and_non_silkscreen_data_match_library': True,
+                     'all_instance_pad_numbering_and_functional_signatures_match_library': True,
                      'no_hash_suffixes_in_library_filenames': all(not re.search(r'__[0-9a-fA-F]{8,}$', item['footprint_name']) for item in unique),
                      'no_library_nets_or_paths': True},
     }

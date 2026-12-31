@@ -1,13 +1,13 @@
 [
   {
     "file": "CODEX-AD2KICAD-TRANSFER.zh-CN.md",
-    "bytes": 7423,
-    "sha256": "e8e7ba532b5efe0aaf767a6a326a8799d39eb8a28b1d444bab5d757c0c7e8a81"
+    "bytes": 8054,
+    "sha256": "beb0062bad750ae52f8fdc38d9a3d0c5cd6094ca112c408881abeb8b855ef590"
   },
   {
     "file": "CONFIGURATION-RECORD-TRANSFER.zh-CN.md",
-    "bytes": 12532,
-    "sha256": "64decfed602c3e82b56b2aed267ada9b5b2403e654305be94d314a316d0e180c"
+    "bytes": 13589,
+    "sha256": "66ee0010dfbd1524efa5046863b94f5612d0ec7ff8c438f62cbc9625e850a7f4"
   },
   {
     "file": "Open-AD2KiCad.ps1",
@@ -16,8 +16,8 @@
   },
   {
     "file": "README-TRANSFER.zh-CN.md",
-    "bytes": 15971,
-    "sha256": "fde04a9c908f44490e4713fabfde21e5065f482b9bcdb60df6892c4b7f4aa3bb"
+    "bytes": 18081,
+    "sha256": "b7ea2376f3e735e805e955c11a03c1a07de81f9e5933eec379c106964ea7323b"
   },
   {
     "file": "RELEASE-NOTES-20260929-clean-root.zh-CN.md",
@@ -40,14 +40,39 @@
     "sha256": "8e0360082a90ffc3546d4213b353bf91c1d0ce990992c85e94a852ef097c3f2f"
   },
   {
+    "file": "RELEASE-NOTES-20261017.zh-CN.md",
+    "bytes": 4253,
+    "sha256": "53b8277a6a6846056c4b79a9aa165c288996f704973f4a8acd2c9fc59eefd5e2"
+  },
+  {
+    "file": "RELEASE-NOTES-20261024.zh-CN.md",
+    "bytes": 5436,
+    "sha256": "29368846255ff922fb0612669e49b41aef9d57833ccb791a354533e4e3d6fb01"
+  },
+  {
+    "file": "RELEASE-NOTES-20261208.zh-CN.md",
+    "bytes": 1654,
+    "sha256": "e1b9170ec2d45963337a2b63ffa9bc3c9a42f5e10271e9fcbe519da265b29309"
+  },
+  {
+    "file": "RELEASE-NOTES-20261209-v8.zh-CN.md",
+    "bytes": 948,
+    "sha256": "649b28c581eb8ceae605bfaa5eccbe68f104e9dff84e92477e5ac875d8389cf2"
+  },
+  {
+    "file": "RELEASE-NOTES-20261209.zh-CN.md",
+    "bytes": 2180,
+    "sha256": "8e8ea53faa7997f70d19c7c7f1792508fc4f011a20bcc29b371632a0c3d9c58f"
+  },
+  {
     "file": "Setup-AD2KiCad.cmd",
     "bytes": 262,
     "sha256": "683a0c2e5470307d8be6bf7800855ab6e8103881fc6f8c3f7388358069da6c10"
   },
   {
     "file": "Setup-AD2KiCad.ps1",
-    "bytes": 7408,
-    "sha256": "413512785b04e15055c142e0f004307dd856e0063ded12f51cbb2318e78ef123"
+    "bytes": 8977,
+    "sha256": "0fed4f375e39e2c8d3a4b0491a88464a8bafbd9083f6756aa3f84f9b0f2858a6"
   },
   {
     "file": "Setup-AD2KiCadEnvironment.ps1",
@@ -61,8 +86,18 @@
   },
   {
     "file": "Test-AD2KiCadFrontend.ps1",
-    "bytes": 17183,
-    "sha256": "ef8defbb4997e033635c0d608b54497f4e5a0beb710374ed87bcd2972d03b0a8"
+    "bytes": 18894,
+    "sha256": "f0a538269c01eaf20d633797da263cc36dffff05857262d4326d2cdfbd3c7c06"
+  },
+  {
+    "file": "ad_source_libraries.py",
+    "bytes": 6866,
+    "sha256": "6709ebdf3f51b169dc162a28bad27937172a384ff2f145808a74428a7a199110"
+  },
+  {
+    "file": "build_release.py",
+    "bytes": 7886,
+    "sha256": "c573bb6edd39c4e0e198790dc79ec96e53edd9dff57dfe8ec922864652069ca2"
   },
   {
     "file": "easyki_setup.py",
@@ -70,19 +105,24 @@
     "sha256": "90559bb2337b3fe84e0598dcd58412c946e0a5a2183de710a7aace32fed5484a"
   },
   {
+    "file": "editor_resave.py",
+    "bytes": 9831,
+    "sha256": "c4a3448afbaed3a07231ed5aabd5733e6a885ee1463a9a2d51ba8be27a2f6924"
+  },
+  {
     "file": "environment_setup.py",
-    "bytes": 31072,
-    "sha256": "30a221b927cd25499be56f282346f1f5aad749e24af8238f5f429ad4a8d15d24"
+    "bytes": 31506,
+    "sha256": "d4d6723b6966d20e63ecf99c386bf0defc9169f63474e0db13c88b5e32fc36c2"
   },
   {
     "file": "extract_footprints.py",
-    "bytes": 27760,
-    "sha256": "0aa2f7b087e280d125353e3eb3735cbda527b62d041c1c5ff7e2ee3f078ba02c"
+    "bytes": 28645,
+    "sha256": "16f7c70fc46a7182e5f00ad65ea6c252b960fba1664d9a2949183fd6d75e03ee"
   },
   {
     "file": "index_footprints.py",
-    "bytes": 5325,
-    "sha256": "0d1f7d51dd073a41a50c1bb07e5be3c59775425916c73e54cbed8de6c96fc1a5"
+    "bytes": 6239,
+    "sha256": "c53d6c1d197fdcec0cae0f3681998d11fb97935fce9ef9a8864e48f454732ffa"
   },
   {
     "file": "mcp_probe.py",
@@ -91,8 +131,8 @@
   },
   {
     "file": "migrate_v1.py",
-    "bytes": 15504,
-    "sha256": "589c5c28dbf92e3489d28b2c5c6a41ffed2122af4f5563dd937ee27253a55f2f"
+    "bytes": 28043,
+    "sha256": "f986f4d93657e2b18720bdc120ba0dc0862f53cb3e74ade4ab4c1ad3ceff950b"
   },
   {
     "file": "model_assets.py",
@@ -111,13 +151,18 @@
   },
   {
     "file": "organize_project.py",
-    "bytes": 46456,
-    "sha256": "2dd15db32ad916faae91ef1cfcf9276666d636c757b77d06c59063055c1613a6"
+    "bytes": 68560,
+    "sha256": "77667a58940ed0aa5aa2bed364d060031099c47b8ff65494b4eb65a097aced51"
   },
   {
     "file": "project_artifacts.py",
     "bytes": 6617,
     "sha256": "181ed8160408bbadd1393dc933b123eb039af5ecdb174984bdc53f17ba785ee5"
+  },
+  {
+    "file": "project_resave.py",
+    "bytes": 3448,
+    "sha256": "42efd061893a1e32b8a49265a7213804ecd8b3808826dbf485f1c578815c614b"
   },
   {
     "file": "project_session.py",
@@ -130,14 +175,34 @@
     "sha256": "816081b47e2808001806af3eb45414147bccc53d65d48e73d2787bd50573175b"
   },
   {
+    "file": "replay_resave.py",
+    "bytes": 4170,
+    "sha256": "8f06ef542170772962f7d52835fd1695a4ab72d4222417ebd210e075d63d2b92"
+  },
+  {
+    "file": "schematic_footprints.py",
+    "bytes": 32229,
+    "sha256": "b5604c61afca1ef28b810f29db0c1e2a49cc7041422e87592e8c2f6fa658a265"
+  },
+  {
     "file": "sexpr.py",
     "bytes": 2668,
     "sha256": "a06a67255ebd021b8539052648433fc788a5f8a2191003b5fbe97663742770f5"
   },
   {
     "file": "source_setup.py",
-    "bytes": 14965,
-    "sha256": "e9d2415e09a1e03acf7f18a57984725ab5eedc79dd0dd722f499f9444d17b73e"
+    "bytes": 15677,
+    "sha256": "965716cfe3304a25701f51a44d170486c996a5d1b0854723d7750c9b027be5c9"
+  },
+  {
+    "file": "source_symbols.py",
+    "bytes": 11073,
+    "sha256": "297bacbedbfebf8ba1b66b4694656d9dfe7b273fb5999a80f8f0aa47474a0a18"
+  },
+  {
+    "file": "test_ad_source_libraries.py",
+    "bytes": 3415,
+    "sha256": "7485bc9509669c145b8ac570f8f8ffbb4d00e69be2bbb35c49d5f033a8c3b8ed"
   },
   {
     "file": "test_artifacts.py",
@@ -145,14 +210,34 @@
     "sha256": "d450cf7ebbde9070605f55ac51a2ffe0d3453a4ad9ceb0d1124ed337c0a3ae2e"
   },
   {
+    "file": "test_cache_migration.py",
+    "bytes": 18292,
+    "sha256": "01fd2b66f0c9eb59971a6bd5913a56db0b78edaa6a048ee8dbf0b53707a273da"
+  },
+  {
     "file": "test_compatibility.py",
     "bytes": 2915,
     "sha256": "72bf5997994a22b44f105ee809509c7f6e65e4145dec84f23e84022c8a76c1e1"
   },
   {
+    "file": "test_conversion_mapping.py",
+    "bytes": 15128,
+    "sha256": "b9c1efed3f8ef13011e0f1bbf349b45a2e465cdb279b2647e28ac4e09eff548c"
+  },
+  {
+    "file": "test_editor_resave.py",
+    "bytes": 7478,
+    "sha256": "0dc31a3ca88389bdf8d5bbdfeb45cd3db6a603a3745951272f46143e61ffa7d9"
+  },
+  {
     "file": "test_environment_preflight.py",
     "bytes": 10919,
     "sha256": "eafcef6d08f3e68be931c9acdf5f47a4d6ac1e3c55b22c1425c94307c28fde84"
+  },
+  {
+    "file": "test_footprint_library_sources.py",
+    "bytes": 12038,
+    "sha256": "8e8d92939fb886e49a6dd24b31a40c36d9d4ef49b10a125176569a33ea304bd5"
   },
   {
     "file": "test_mcp_registration.py",
@@ -165,9 +250,29 @@
     "sha256": "f2ac99049556253b0b5f3d9d1d134b08f2ea69736d79730682a0370946944c6b"
   },
   {
+    "file": "test_project_resave.py",
+    "bytes": 2678,
+    "sha256": "391a3c413a3f531784a7a0560dc50b04de227e374d4901de21b3f11fbeaa3840"
+  },
+  {
+    "file": "test_replay_resave.py",
+    "bytes": 3717,
+    "sha256": "756cd8e708d4996ed27c2bbf9bc5b225e3d6458a960206c684b33400c5abe9ae"
+  },
+  {
+    "file": "test_schematic_footprints.py",
+    "bytes": 17637,
+    "sha256": "a1e556dd0c488916591daaf15a121267339f24b6d2af4d0d181638d66fc2b525"
+  },
+  {
     "file": "test_source_setup.py",
-    "bytes": 12560,
-    "sha256": "f9d67ca2c199c3f969e62ae4e01b007b9003480e1b3409f0d5320eb663904a52"
+    "bytes": 17441,
+    "sha256": "157c6f91e8f40cbb54007777aa066011b10f65567d13f22c6ae467086cabf558"
+  },
+  {
+    "file": "test_source_symbols.py",
+    "bytes": 5994,
+    "sha256": "e2042a707bcc82dad4057170565b4109d35885ad5488767e6ab1d1b04745b242"
   },
   {
     "file": "test_tool_setup.py",

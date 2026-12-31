@@ -32,10 +32,13 @@ NETWORK_TIMEOUT = 60
 DOWNLOAD_DEADLINE = 600
 SKILLS = ("kicad", "spice", "emc", "datasheets", "bom", "digikey", "mouser",
           "lcsc", "element14", "jlcpcb", "pcbway")
+HAPPY_ANALYZERS = ("analyze_schematic.py", "analyze_pcb.py")
+# Newer checkouts moved the parser into kicad_core. A repaired installation
+# may still have the old file because skill updates preserve unrelated files.
+HAPPY_PARSERS = (("kicad_core/sexp.py", "kicad_core.sexp"), ("sexp_parser.py", "sexp_parser"))
 REPOSITORIES = {
     HAPPY_URL: ("aklofas/kicad-happy", tuple("skills/" + name + "/SKILL.md" for name in SKILLS)
-                + tuple("skills/kicad/scripts/" + name for name in
-                        ("analyze_schematic.py", "analyze_pcb.py", "sexp_parser.py"))),
+                + tuple("skills/kicad/scripts/" + name for name in HAPPY_ANALYZERS)),
     MCP_URL: ("mixelpixx/KiCAD-MCP-Server", ("package.json", "requirements.txt",
                                           "python/kicad_interface.py", "src/index.ts", "tsconfig.json")),
 }
@@ -49,12 +52,23 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _missing_files(root: Path, required: tuple[str, ...]) -> list[str]:
+def find_happy_parser(scripts: Path) -> tuple[Path, str] | None:
+    """Select the same local parser for source validation, probes and hashing."""
+    for relative, module in HAPPY_PARSERS:
+        path = _plain_path(scripts / relative)
+        if path.is_file():
+            return path, module
+    return None
+
+
+def _missing_files(root: Path, url: str) -> list[str]:
     missing = []
-    for relative in required:
+    for relative in REPOSITORIES[url][1]:
         candidate = _plain_path(root / relative)
         if not candidate.is_file():
             missing.append(relative)
+    if url == HAPPY_URL and not find_happy_parser(root / "skills/kicad/scripts"):
+        missing.append(" or ".join("skills/kicad/scripts/" + name for name, _ in HAPPY_PARSERS))
     return missing
 
 
@@ -253,9 +267,9 @@ def ensure_source(url: str, target: Path) -> bool:
     """
     if url not in REPOSITORIES:
         raise ValueError("Only the two official AD2KiCad source repository URLs are allowed")
-    repository, required = REPOSITORIES[url]
+    repository = REPOSITORIES[url][0]
     target = _plain_path(Path(target))
-    if target.is_dir() and not _missing_files(target, required):
+    if target.is_dir() and not _missing_files(target, url):
         return False
     _target_is_empty(target)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -277,7 +291,7 @@ def ensure_source(url: str, target: Path) -> bool:
             archive_hash = _sha256(archive)
             source = _extract_archive(archive, staging / "unpacked", repository, commit, skipped_links)
             method = "github_commit_zip"
-        missing = _missing_files(source, required)
+        missing = _missing_files(source, url)
         if missing:
             raise RuntimeError("Official source is incomplete: " + ", ".join(missing))
         record = {"version": 1, "repository": repository, "commit": commit,

@@ -140,6 +140,11 @@ import json, pathlib, sys
 events = pathlib.Path(__file__).with_name('project-events.jsonl')
 with events.open('a', encoding='utf-8') as stream:
     stream.write(json.dumps({'worker':pathlib.Path(__file__).name, 'args':sys.argv[1:]}, ensure_ascii=False) + '\n')
+if pathlib.Path(__file__).name == 'organize_project.py':
+    project = pathlib.Path(sys.argv[sys.argv.index('--project') + 1])
+    report = project/'_ad2kicad_work'/'AD2KICAD_REPORT.json'
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text(json.dumps({'library_only_schematic_instances': [{'reference': 'TP1'}]}), encoding='utf-8')
 print('stub project worker complete')
 '@
 foreach ($name in @('organize_project.py','index_footprints.py')) { [System.IO.File]::WriteAllText((Join-Path $fixture $name), $projectStub, $utf8NoBom) }
@@ -154,7 +159,14 @@ Expect-Failure { Invoke-AD2KiCadNative -Executable $childPowerShell -ArgumentLis
 Check (-not (Test-Path -LiteralPath (Join-Path $fixture 'main-environment-call.json'))) 'Main validation failures never call environment setup'
 foreach ($suffix in @('.kicad_pro','.kicad_pcb','.kicad_sch')) { [System.IO.File]::WriteAllText((Join-Path $project ('example' + $suffix)), 'test fixture', $utf8NoBom) }
 $mainRunArguments = $mainArguments + @('-ProjectRoot',$project,'-CodexRoot',(Join-Path $base 'codex settings'),'-NodeRoot',$choices.NodeRoot,'-NodeConfigRoot',$choices.NodeConfigRoot)
-Invoke-AD2KiCadNative -Executable $childPowerShell -ArgumentList $mainRunArguments -Label 'Main' -Capture | Out-Null
+$sourceLibraryDir = Join-Path $fixture '原 AD 库 [0603]'
+Expect-Failure { Invoke-AD2KiCadNative -Executable $childPowerShell -ArgumentList ($mainRunArguments + @('-SourceLibraryDir',$sourceLibraryDir)) -Label 'Main' -Capture } 'AD 原库目录不存在' 'Main rejects a missing AD library directory before setup'
+Check (-not (Test-Path -LiteralPath (Join-Path $fixture 'main-environment-call.json'))) 'Invalid source directory does not run environment setup'
+[System.IO.Directory]::CreateDirectory($sourceLibraryDir) | Out-Null
+$mainOutput = Invoke-AD2KiCadNative -Executable $childPowerShell -ArgumentList ($mainRunArguments + @('-SourceLibraryDir',$sourceLibraryDir)) -Label 'Main' -Capture
+Check ($mainOutput -match '1 个原理图实例已解析封装库引用，未关联板上器件') 'Main reports library-only instance count'
+$mainSummary = Get-Content -LiteralPath (Join-Path $project '_ad2kicad_work\AD2KICAD_SETUP_RUN.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+Check ($mainSummary.library_only_schematic_instances -eq 1) 'Main summary records unresolved association count'
 $mainCall = Get-Content -LiteralPath (Join-Path $fixture 'main-environment-call.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 Check ($mainCall.codex_root -eq (Join-Path $base 'codex settings') -and $mainCall.node_root -eq $choices.NodeRoot -and $mainCall.node_config_root -eq $choices.NodeConfigRoot -and $mainCall.noninteractive) 'Main forwards custom Codex/Node paths and noninteractive mode'
 $runSummary = Get-Content -LiteralPath (Join-Path $project '_ad2kicad_work\AD2KICAD_SETUP_RUN.json') -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -162,6 +174,9 @@ Check ($runSummary.passed -and -not $runSummary.verify_only -and $runSummary.lib
 [System.IO.File]::WriteAllText((Join-Path $project '_ad2kicad_work\AD2KICAD_REPORT.json'), '{"library_name":"ExistingLib"}', $utf8NoBom)
 Invoke-AD2KiCadNative -Executable $childPowerShell -ArgumentList ($mainRunArguments + @('-VerifyOnly')) -Label 'Main verify' -Capture | Out-Null
 $projectEvents = @(Get-Content -LiteralPath (Join-Path $fixture 'project-events.jsonl') -Encoding UTF8 | ForEach-Object { $_ | ConvertFrom-Json })
+$sourceOption = [array]::IndexOf($projectEvents[0].args, '--source-library-dir')
+Check ($sourceOption -ge 0 -and $projectEvents[0].args[$sourceOption + 1] -eq $sourceLibraryDir) 'Main forwards the literal AD library directory as one argument'
+Check ($projectEvents[2].args -notcontains '--source-library-dir') 'No explicit AD library directory leaves discovery to the project worker'
 Check ($projectEvents.Count -eq 4 -and $projectEvents[2].args -contains '--verify-only' -and $projectEvents[2].args -contains '--library-name=ExistingLib' -and $projectEvents[3].worker -eq 'index_footprints.py') 'VerifyOnly preserves environment step, prior library name, project verification and index validation'
 
 # Read-only execution of the argument builder proves default-config.json is

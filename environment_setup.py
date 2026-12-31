@@ -18,11 +18,7 @@ from mcp_probe import probe
 from tool_locations import inspect_tool_locations, remember_tool_locations, validate_tool_plan
 from easyki_setup import ensure_easyki, _plain_path
 from node_setup import ensure_node
-from source_setup import ensure_source
-
-HAPPY_URL = "https://github.com/aklofas/kicad-happy.git"
-MCP_URL = "https://github.com/mixelpixx/KiCAD-MCP-Server.git"
-SKILLS = ("kicad", "spice", "emc", "datasheets", "bom", "digikey", "mouser", "lcsc", "element14", "jlcpcb", "pcbway")
+from source_setup import HAPPY_ANALYZERS, HAPPY_URL, MCP_URL, SKILLS, ensure_source, find_happy_parser
 
 
 def run(argv, *, cwd=None, env=None, timeout=300, check=True):
@@ -73,50 +69,70 @@ def ensure_pip(python):
     return True
 
 
+def probe_happy_core(scripts):
+    selected = find_happy_parser(scripts)
+    if not selected:
+        raise RuntimeError(f"Missing kicad-happy S-expression parser in {scripts}")
+    parser, module = selected
+    for filename in HAPPY_ANALYZERS:
+        analyzer = _plain_path(scripts / filename)
+        if not analyzer.is_file():
+            raise RuntimeError(f"Missing kicad-happy analyzer: {analyzer}")
+        schema = run([sys.executable, "-B", "-X", "utf8", analyzer, "--schema"], timeout=90)
+        json.loads(schema.stdout)
+    parser_code = """
+import importlib, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+parser = importlib.import_module(sys.argv[2])
+if Path(parser.__file__).resolve() != Path(sys.argv[3]).resolve():
+    raise RuntimeError("Loaded parser outside the selected kicad-happy installation")
+if parser.parse('(kicad_pcb (version 20241229))') != ['kicad_pcb', ['version', '20241229']]:
+    raise RuntimeError("Invalid kicad-happy S-expression parse result")
+"""
+    run([sys.executable, "-I", "-B", "-c", parser_code, scripts, module, parser], timeout=90)
+    return {"parser_module": module, "parser_path": str(parser), "parser_sha256": sha256(parser)}
+
+
 def check_happy(codex_root, output, smoke_schematic):
     skills_root = codex_root / "skills"
-    missing = [name for name in SKILLS if not (skills_root / name / "SKILL.md").is_file()]
-    required = ("analyze_schematic.py", "analyze_pcb.py", "sexp_parser.py")
-    core_missing = [name for name in required if not (skills_root / "kicad" / "scripts" / name).is_file()]
+    missing = [name for name in SKILLS if not _plain_path(skills_root / name / "SKILL.md").is_file()]
+    kicad = skills_root / "kicad"
+    scripts = kicad / "scripts"
+    require_plain_tree(scripts)
     # Detect a broken existing installation as well as missing files. A healthy
     # copy is left untouched; the health error is retained if repair is needed.
     repair_reason = None
-    if not core_missing:
-        try:
-            for filename in ("analyze_schematic.py", "analyze_pcb.py"):
-                schema = run([sys.executable, skills_root / "kicad" / "scripts" / filename, "--schema"], timeout=90)
-                json.loads(schema.stdout)
-        except Exception as exc:
-            core_missing = ["unhealthy-core"]
-            repair_reason = str(exc)
+    try:
+        parser_info = probe_happy_core(scripts)
+    except (RuntimeError, OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+        parser_info = None
+        repair_reason = str(exc)
     installed = []
-    if missing or core_missing:
+    if missing or parser_info is None:
         checkout = codex_root / "tools" / "kicad-happy"
         clone_if_missing(HAPPY_URL, checkout)
         for name in SKILLS:
             target = skills_root / name
-            if name not in missing and not (name == "kicad" and core_missing):
+            if name not in missing and not (name == "kicad" and parser_info is None):
                 continue
             source = checkout / "skills" / name
             if not (source / "SKILL.md").is_file():
                 raise RuntimeError(f"Source skill is incomplete: {source}")
             require_plain_tree(source)
             require_plain_tree(target)
+            if name == "kicad":
+                probe_happy_core(source / "scripts")
             if target.exists():
                 backup = codex_root / "backups" / "ad2kicad" / (name + "-" + dt.datetime.now().strftime("%Y%m%d-%H%M%S"))
                 shutil.copytree(target, backup, symlinks=True)
             shutil.copytree(source, target, dirs_exist_ok=True, symlinks=True)
             installed.append(name)
-    kicad = skills_root / "kicad"
-    for filename in ("analyze_schematic.py", "analyze_pcb.py"):
-        schema = run([sys.executable, kicad / "scripts" / filename, "--schema"], timeout=90)
-        json.loads(schema.stdout)
-    parser = kicad / "scripts" / "sexp_parser.py"
-    parser_code = "import sys; sys.path.insert(0, sys.argv[1]); import sexp_parser; assert sexp_parser.parse('(kicad_pcb (version 20241229))')[0] == 'kicad_pcb'"
-    run([sys.executable, "-c", parser_code, parser.parent])
+    if "kicad" in installed:
+        parser_info = probe_happy_core(scripts)
     result = {"passed": True, "path": str(kicad), "reused": not installed,
               "installed_skills": installed, "skill_count": len(SKILLS),
-              "python": sys.executable, "parser_sha256": sha256(parser),
+              "python": sys.executable, **parser_info,
               "checks": ["schematic analyzer schema", "pcb analyzer schema", "S-expression parser"]}
     if repair_reason:
         result["repair_reason"] = repair_reason

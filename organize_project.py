@@ -7,6 +7,7 @@ Run using the Python shipped with KiCad (pcbnew is required by the helper).
 from __future__ import annotations
 import argparse
 import collections
+from dataclasses import dataclass, field
 import hashlib
 import json
 import os
@@ -19,6 +20,7 @@ import time
 from sexpr import Atom, Node, parse, quote, edits, replace_atom, semantic
 from netlist_compat import INVALID_XML, read_netlist
 from project_artifacts import artifact_path, find_artifact, relocate_legacy_artifacts
+from ad_source_libraries import snapshot_source_libraries, source_bindings
 
 NICK = 'AD2Kicad'
 
@@ -35,26 +37,45 @@ def report_nickname(report):
 def digest(path): return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 def verify_output_hashes(root, report):
-    """Permit only KiCad's derived used_designators cache to differ from a saved project."""
+    """Recognize editor saves against the exact output verified on the previous run."""
+    from editor_resave import schematic_resave
+    from project_resave import project_changes
     root=Path(root)
     metadata=[]
+    settings=None
+    def verified_snapshot(rel):
+        snapshot=root/report['run_directory']/'output'/rel
+        snapshot.resolve().relative_to((root/'_ad2kicad_work').resolve())
+        if snapshot.is_file():
+            data=snapshot.read_bytes()
+            if hashlib.sha256(data).hexdigest()==report['output_hashes'][rel]:
+                return data
+        raise RuntimeError('Verified output snapshot missing or changed: '+rel)
     for rel,expected in report['output_hashes'].items():
         file=root/rel
-        if digest(file)==expected: continue
-        if rel==report['project_name']+'.kicad_pro':
-            snapshot=root/report['run_directory']/'output'/rel
-            snapshot.resolve().relative_to((root/'_ad2kicad_work').resolve())
-            if snapshot.is_file() and digest(snapshot)==expected:
-                before=json.loads(snapshot.read_text(encoding='utf-8'))
-                after=json.loads(file.read_text(encoding='utf-8'))
-                before_cache=before.get('schematic',{}).pop('used_designators',None)
-                after_cache=after.get('schematic',{}).pop('used_designators',None)
-                if before==after and isinstance(after_cache,(str,type(None))):
-                    metadata.append({'file':rel,'field':'schematic.used_designators',
-                                     'before':before_cache,'after':after_cache,
-                                     'recorded_sha256':expected,'current_sha256':digest(file)})
-                    continue
-        raise RuntimeError('Managed file changed since verified run: '+rel)
+        data=file.read_bytes()
+        actual=hashlib.sha256(data).hexdigest()
+        if actual==expected: continue
+        project_name=report['project_name']
+        project_file=project_name+'.kicad_pro'
+        changes=None
+        if rel==project_file:
+            changes=project_changes(json.loads(verified_snapshot(rel)),json.loads(data))
+        elif file.suffix=='.kicad_sch':
+            if settings is None:
+                settings=json.loads(verified_snapshot(project_file)).get('schematic',{})
+            tops=settings.get('top_level_sheets',[])
+            roots={top['uuid'] for top in tops}
+            state=schematic_resave(verified_snapshot(rel).decode('utf-8-sig'),data.decode('utf-8-sig'),
+                                   project_name=project_name,root_uuids=roots,
+                                   bus_aliases=settings.get('bus_aliases',{}))
+            if state is not None:
+                changes=[{'field':'schematic_resave','state':state}] if any(state.values()) else []
+        if changes is None:
+            raise RuntimeError('Managed file changed since verified run: '+rel+
+                               ' (content differs beyond recognized KiCad save changes)')
+        for change in changes or [{'field':'serialization'}]:
+            metadata.append({**change,'file':rel,'recorded_sha256':expected,'current_sha256':actual})
     return metadata
 
 def write_json(path, data):
@@ -134,7 +155,7 @@ def erc_counts(path):
     d=json.loads(Path(path).read_text(encoding='utf-8'))
     return dict(collections.Counter(v['type'] for s in d.get('sheets',[]) for v in s.get('violations',[])))
 
-def symbol_text(text, node, name, fp, cached=False):
+def symbol_text(text, node, name, fp, cached=False, filters=None):
     old=node.value(); oldstem=old.split(':')[-1]
     replacement=[replace_atom(node.items[1], NICK+':'+name if cached else name)]
     for child in node.children('symbol'):
@@ -144,54 +165,206 @@ def symbol_text(text, node, name, fp, cached=False):
         replacement.append(replace_atom(child.items[1],name+childname[len(oldstem):]))
     prop=node.prop('Footprint')
     if prop: replacement.append(replace_atom(prop.items[2],fp))
+    filter_prop=node.prop('ki_fp_filters')
+    if filters is not None and filter_prop:
+        replacement.append(replace_atom(filter_prop.items[2],filters))
     if node.child('extends'): raise ValueError('Inherited symbol needs resolution: '+old)
     offset=node.start
     return edits(text[node.start:node.end],[(a-offset,b-offset,c) for a,b,c in replacement])
 
-def collect_symbols(input_dir,out_dir,fp_report,root_name):
+@dataclass
+class SymbolDefinition:
+    source_name: str
+    template: str
+    preferred: bool
+    footprints: set = field(default_factory=set)
+    filters: set = field(default_factory=set)
+    uses: int = 0
+
+    @property
+    def footprint(self):
+        return next(iter(self.footprints)) if len(self.footprints)==1 else ''
+
+
+def symbol_stem(name):
+    return re.sub(r'[^\w.+-]+', '_', name)[:72] or 'Symbol'
+
+
+def assign_symbol_names(definitions):
+    """Reserve source names before assigning footprint and numbered variants."""
+    groups = collections.defaultdict(list)
+    for key, definition in definitions.items():
+        groups[symbol_stem(definition.source_name).casefold()].append(key)
+    occupied = set(groups)
+    names = {}
+
+    def priority(key):
+        definition = definitions[key]
+        return (symbol_stem(definition.source_name) != definition.source_name,
+                -definition.uses, definition.source_name, definition.footprint, key)
+
+    for group in sorted(groups):
+        primary, *variants = sorted(groups[group], key=priority)
+        names[primary] = symbol_stem(definitions[primary].source_name)
+        for key in variants:
+            definition = definitions[key]
+            base = symbol_stem(definition.source_name)
+            if definition.footprint:
+                base += '_' + symbol_stem(definition.footprint.rsplit(':', 1)[-1])
+            name = base
+            number = 2
+            while name.casefold() in occupied:
+                name = f'{base}_Variant{number}'
+                number += 1
+            names[key] = name
+            occupied.add(name.casefold())
+    return names
+
+
+def collect_symbols(input_dir,out_dir,fp_report,root_name,*,source_libraries=None,baseline_netlists=None):
+    from source_symbols import (member_shape, placed_properties, preserve_unit_netlist_values,
+                                rotate_instance_fields, source_member_name)
     tops,owners=schematic_topology(input_dir,root_name)
     root_uuids={row['source_file']:row['uuid'] for row in tops}
     byref={r:[x for x in fp_report['footprint_map'] if x['reference']==r] for r in {x['reference'] for x in fp_report['footprint_map'] if x['reference']}}
-    for ref,rows in byref.items():
-        if len(rows)!=1: raise ValueError('Duplicate PCB reference: '+ref)
-    all_defs={}; mapping=[]; identities=[]; count=0
+    byname=collections.defaultdict(set)
+    named_source_footprints = {row['library_id'] for row in fp_report.get('footprint_library_sources', [])
+                               if row['source_kind'] == 'altium_pcblib'}
+    for row in fp_report['footprint_map']:
+        name=row.get('old_name','').rsplit(':',1)[-1]
+        if name: byname[name].add(row['library_id'])
+    import_cache={}
+    for row in [*fp_report.get('source_footprint_matches',[]),
+                *fp_report.get('schematic_cache_footprints',[])]:
+        for source_id in row['source_ids']:
+            if source_id in import_cache:
+                raise ValueError('Duplicate project import cache source ID: '+source_id)
+            import_cache[source_id]=row
+    associated_units=fp_report.get('pcb_associated_symbol_uuids',{})
+    library_only=[]
+    all_defs={}; mapping=[]; identities=[]; pending_sheets=[]
     root_text=(input_dir/(root_name+'.kicad_sch')).read_text(encoding='utf-8')
     root_uuid=parse(root_text).child('uuid').value()
     sheet_names={}
+    sheets=[]
+    component_units=collections.defaultdict(set)
     for file in sorted(input_dir.glob('*.kicad_sch')):
+        text=file.read_text(encoding='utf-8')
+        doc=parse(text)
+        sheets.append((file,text,doc))
+        for instance in doc.children('symbol'):
+            ref=instance.prop('Reference').value(2)
+            if not ref.startswith('#') and instance.child('unit') and instance.prop('Value'):
+                component_units[owners[file.name],ref].add(
+                    (file.name,instance.child('uuid').value(),instance.child('unit').value(),
+                     instance.prop('Value').value(2)))
+    # KiCad picks one value for a physical package when imported units disagree.
+    # Retain its imported definitions and ordering to preserve the exported value.
+    conflicting={component for component,units in component_units.items()
+                 if len({row[0] for row in units})==1 and len({row[3] for row in units})>1
+                 and len({row[2] for row in units})==len(units)}
+    baseline_values=collections.defaultdict(dict)
+    for owner,netlist in (baseline_netlists or {}).items():
+        if any(component[0]==owner for component in conflicting):
+            components=read_netlist(netlist).findall('./components/comp')
+            reference_counts=collections.Counter(comp.attrib['ref'] for comp in components)
+            for comp in components:
+                ref=comp.attrib['ref']
+                units=component_units.get((owner,ref),())
+                if ((owner,ref) in conflicting and reference_counts[ref]==1
+                        and {row[1] for row in units}==set(comp.findtext('tstamps','').split())):
+                    baseline_values[owner][ref]=comp.findtext('value','')
+    for file,text,doc in sheets:
         owner_uuid=root_uuids[owners[file.name]]
         relative=file.name if file.name in root_uuids else '00_sheet/'+file.name
-        text=file.read_text(encoding='utf-8'); doc=parse(text)
         cache=doc.child('lib_symbols')
         if cache is None: raise ValueError('No embedded lib_symbols in '+file.name)
         defs={x.value():x for x in cache.children('symbol')}
-        used={}; repl=[]
+        usages=[]; repl=[]; resolved={}
         for instance in doc.children('symbol'):
             oldid=instance.child('lib_id').value()
             alias=instance.child('lib_name')
             effective=alias.value() if alias else oldid
             if effective not in defs: raise ValueError('Missing cached definition '+effective)
             ref=instance.prop('Reference').value(2)
-            fp=byref[ref][0]['library_id'] if ref in byref else ''
-            if not ref.startswith('#') and ref not in byref:
-                raise ValueError('Schematic reference has no PCB footprint: '+ref)
-            template=symbol_text(text,defs[effective],'SYMBOL',fp)
-            signature=json.dumps(semantic(parse(template)),ensure_ascii=False,separators=(',',':'))
-            key=hashlib.sha256(signature.encode('utf-8')).hexdigest()
-            # Content + mapped footprint distinguish same-name variants across sheets.
+            rows=byref.get(ref,[])
+            if ref in associated_units and instance.child('uuid').value() not in associated_units[ref]:
+                rows=[]
+            if len(rows)>1:
+                raise ValueError('Ambiguous PCB reference used by schematic: '+ref)
+            fp=rows[0]['library_id'] if rows else ''
+            if not ref.startswith('#') and not rows:
+                original=instance.prop('Footprint')
+                original=original.value(2) if original else ''
+                source_name=original.rsplit(':',1)[-1]
+                candidates=byname.get(source_name,set())
+                cached=import_cache.get(original)
+                qualifier=original.rpartition(':')[0]
+                if cached is None and qualifier and qualifier.casefold() != (root_name+'-import-fps').casefold():
+                    # A unique board name cannot establish a different Altium library's identity.
+                    candidates=candidates-named_source_footprints
+                if len(candidates)!=1 and cached is None:
+                    raise ValueError('Schematic reference has no unique PCB footprint definition: '
+                                     +ref+' ('+original+'); PCB candidates: '+(', '.join(sorted(candidates)) or 'none')
+                                     +'; no exact footprint in eligible project source libraries')
+                fp=cached['library_id'] if cached else next(iter(candidates))
+                basis=cached.get('source_kind','project_import_cache') if cached else 'unique_pcb_footprint_name'
+                library_only.append({'file':relative,'uuid':instance.child('uuid').value(),
+                                     'reference':ref,'source_footprint':original,'footprint':fp,
+                                     'mapping_basis':basis})
+            placed=defs[effective]
+            # These fields already belong to the placed instance. All pin and
+            # drawing data, power values and behavioral properties stay in the key.
+            ordinary={'Reference','Value','Description','Datasheet'} if not placed.child('power') else set()
+            overrides=frozenset({'Footprint'} | {p.value() for p in instance.children('property')
+                                                 if p.value() in ordinary})
+            at=instance.child('at')
+            allow_rotation=at is not None and len(at.items)==4 and not instance.child('mirror')
+            preserve_units=(owners[file.name],ref) in conflicting
+            cache_key=(oldid,effective,overrides,allow_rotation,preserve_units)
+            if cache_key not in resolved:
+                match=None
+                provenance={'symbol_source':'schematic_cache','source_fallback_reason':'no_matching_library'}
+                if preserve_units:
+                    provenance['source_fallback_reason']='inconsistent_multi_unit_values'
+                elif source_libraries is not None and not placed.child('power'):
+                    match,provenance=source_libraries.match(oldid,placed,allow_rotation)
+                if match:
+                    chosen_text,chosen=placed_properties(*match,text,placed,overrides)
+                    source_name=chosen.value()
+                    namespace=('source',provenance['source_file'],source_name)
+                else:
+                    chosen_text,chosen=text,placed
+                    source_name=oldid.rsplit(':',1)[-1] if preserve_units else source_member_name(oldid)
+                    namespace=('cache',oldid.rpartition(':')[0],source_name)
+                shape=member_shape(chosen,overrides)
+                template=symbol_text(chosen_text,chosen,'SYMBOL','')
+                # Include override names so an omitted instance field can never
+                # silently acquire the default from another library definition.
+                key=(source_name,shape,tuple(sorted(overrides)),namespace)
+                resolved[cache_key]=(key,template,provenance)
+            key,template,provenance=resolved[cache_key]
+            rotation=provenance.get('source_rotation_degrees',0)
+            if rotation:
+                repl.extend(rotate_instance_fields(instance,rotation))
+            preferred=provenance['symbol_source']=='altium_schlib'
             if key not in all_defs:
-                stem=re.sub(r'[^A-Za-z0-9_.+-]+','_',oldid.split(':')[-1])[:72] or 'Symbol'
-                name=stem+'__'+key[:12]
-                all_defs[key]={'name':name,'text':symbol_text(text,defs[effective],name,fp),'fp':fp}
-            name=all_defs[key]['name'];newid=NICK+':'+name
-            used[name]=symbol_text(text,defs[effective],name,fp,True)
-            repl.append(replace_atom(instance.child('lib_id').items[1],newid))
+                all_defs[key]=SymbolDefinition(key[0],template,preferred)
+            definition=all_defs[key]
+            if (not preferred,template)<(not definition.preferred,definition.template):
+                definition.template=template
+                definition.preferred=preferred
+            definition.footprints.add(fp)
+            filter_prop=placed.prop('ki_fp_filters')
+            definition.filters.update(filter_prop.value(2).split() if filter_prop and filter_prop.value(2) else [''])
+            definition.uses+=1
             if alias: repl.append((alias.start,alias.end,''))
             prop=instance.prop('Footprint')
             if prop: repl.append(replace_atom(prop.items[2],fp))
             elif fp: raise ValueError('Missing instance Footprint property for '+ref)
-            count+=1
-            mapping.append({'file':relative,'uuid':instance.child('uuid').value(),'reference':ref,'old_lib_id':oldid,'effective_cached_id':effective,'lib_id':newid,'footprint':fp})
+            row={'file':relative,'uuid':instance.child('uuid').value(),'reference':ref,'old_lib_id':oldid,'effective_cached_id':effective,'footprint':fp,**provenance}
+            mapping.append(row)
+            usages.append((instance.child('lib_id').items[1],key,row))
             # Correct stale imported root UUID in stored instance associations.
             instances=instance.child('instances')
             if instances:
@@ -204,7 +377,6 @@ def collect_symbols(input_dir,out_dir,fp_report,root_name):
                             newpath='/'.join(parts)
                             repl.append(replace_atom(path.items[1],newpath))
                             identities.append({'file':file.name,'uuid':instance.child('uuid').value(),'old':oldpath,'new':newpath})
-        repl.append((cache.start,cache.end,'(lib_symbols\n'+'\n'.join(used[k] for k in sorted(used))+'\n)'))
         for sheet in doc.children('sheet'):
             target=sheet.prop('Sheetfile')
             if not target or not (input_dir/target.value(2)).is_file(): raise ValueError('Missing child sheet')
@@ -222,23 +394,68 @@ def collect_symbols(input_dir,out_dir,fp_report,root_name):
                 if alias_name not in existing:
                     entries.append('(bus_alias '+quote(alias_name)+' (members '+' '.join(quote(x) for x in members)+'))')
             if entries: repl.append((doc.end-1,doc.end-1,'\n'+'\n'.join(entries)+'\n'))
-        (out_dir/relative).write_text(edits(text,repl),encoding='utf-8')
-    lib='(kicad_symbol_lib (version 20241209) (generator "ad2kicad_setup")\n'+'\n'.join(all_defs[k]['text'] for k in sorted(all_defs,key=lambda x:all_defs[x]['name']))+'\n)\n'
+        pending_sheets.append((relative,text,repl,cache.start,cache.end,usages))
+
+    names = assign_symbol_names(all_defs)
+    library_symbols = {}
+    cached_symbols = {}
+    for key, definition in all_defs.items():
+        name = names[key]
+        node = parse(definition.template)
+        filters='' if '' in definition.filters else ' '.join(sorted(definition.filters))
+        library_symbols[name] = symbol_text(definition.template, node, name, definition.footprint, filters=filters)
+        cached_symbols[name] = symbol_text(definition.template, node, name, definition.footprint, cached=True, filters=filters)
+    for relative, text, repl, cache_start, cache_end, usages in pending_sheets:
+        used = set()
+        for atom, key, row in usages:
+            name = names[key]
+            used.add(name)
+            row['lib_id'] = NICK + ':' + name
+            repl.append(replace_atom(atom, row['lib_id']))
+        contents = '\n'.join(cached_symbols[name] for name in sorted(used))
+        repl.append((cache_start, cache_end, '(lib_symbols\n' + contents + '\n)'))
+        result=edits(text,repl)
+        values=baseline_values.get(owners[Path(relative).name],{})
+        if values:
+            result=preserve_unit_netlist_values(result,values)
+        (out_dir/relative).write_text(result,encoding='utf-8')
+    lib='(kicad_symbol_lib (version 20241209) (generator "ad2kicad_setup")\n'+'\n'.join(library_symbols[n] for n in sorted(library_symbols))+'\n)\n'
     (out_dir/'01_Lib'/(NICK+'.kicad_sym')).write_text(lib,encoding='utf-8')
-    return {'instance_count':count,'unique_symbol_count':len(all_defs),'symbol_map':mapping,'instance_path_repairs':identities,'root_uuid':root_uuid,'sheets':sheet_names,'top_level_sheets':tops,'root_uuids':root_uuids,'sheet_owners':owners}
+    schematic_refs={row['reference'] for row in mapping}
+    unmatched_pcb=[{'uuid':row['uuid'],'reference':row['reference'],'footprint':row['library_id']}
+                   for row in fp_report['footprint_map'] if row['reference'] not in schematic_refs]
+    return {'instance_count':len(mapping),'unique_symbol_count':len(all_defs),'symbol_map':mapping,'instance_path_repairs':identities,'root_uuid':root_uuid,'sheets':sheet_names,'top_level_sheets':tops,'root_uuids':root_uuids,'sheet_owners':owners,
+            'library_only_schematic_instances':library_only,'unmatched_pcb_instances':unmatched_pcb,
+            'duplicate_pcb_references':{ref:[row['uuid'] for row in rows] for ref,rows in byref.items() if len(rows)>1}}
 
 def remap_pcb(input_file,output_file,fp_report,symbol_report,baseline_net):
     text=input_file.read_text(encoding='utf-8');doc=parse(text)
     byuuid={x['uuid']:x for x in fp_report['footprint_map']}
     symbol_files={(row['reference'],row['uuid']):row['file'] for row in symbol_report['symbol_map']}
     sources=baseline_net if isinstance(baseline_net,dict) else {input_file.stem+'.kicad_sch':baseline_net}
-    comps={};component_roots={}
+    board_references={row['reference'] for row in fp_report['footprint_map']}
+    candidates=collections.defaultdict(list)
     for source_name,netlist in sources.items():
         for comp in read_netlist(netlist).findall('./components/comp'):
             reference=comp.attrib['ref']
-            if reference in comps: raise ValueError('Duplicate component between top-level circuits: '+reference)
-            comps[reference]=comp
-            component_roots[reference]=symbol_report.get('root_uuids',{}).get(source_name,symbol_report['root_uuid'])
+            # Imported repeated sheets may have duplicate designators with no
+            # board counterpart. They cannot affect a PCB association; retain
+            # them in the baseline comparison without inventing a binding.
+            if reference not in board_references: continue
+            candidates[reference].append((source_name,comp))
+    comps={}
+    selected_by_ref=fp_report.get('pcb_associated_symbol_uuids',{})
+    for reference,choices in candidates.items():
+        if len(choices)>1:
+            selected=set(selected_by_ref.get(reference,[]))
+            choices=[(source,component) for source,component in choices
+                     if selected and selected.issubset(component.findtext('tstamps','').split())]
+            if len(choices)!=1:
+                raise ValueError('Duplicate component used by PCB association: '+reference
+                                 +' (no unique schematic UUID match)')
+        source_name,comp=choices[0]
+        root=symbol_report.get('root_uuids',{}).get(source_name,symbol_report['root_uuid'])
+        comps[reference]=(root,comp)
     repl=[];pathrepairs=[]
     for fp in doc.children('footprint'):
         item=byuuid[fp.child('uuid').value()]
@@ -253,9 +470,10 @@ def remap_pcb(input_file,output_file,fp_report,symbol_report,baseline_net):
                 repl.append(replace_atom(model.items[1],reference['target']))
         ref=item['reference']
         if ref in comps:
-            comp=comps[ref]; sheetpath=comp.find('sheetpath').attrib['tstamps']
+            root,comp=comps[ref]; sheetpath=comp.find('sheetpath').attrib['tstamps']
+            # KiCad exports the representative unit first, including for multi-unit parts.
             tstamp=comp.findtext('tstamps','').split()[0]
-            newpath='/'+component_roots[ref]+sheetpath+tstamp
+            newpath='/'+root+sheetpath+tstamp
             oldpath=fp.child('path')
             if oldpath:
                 repl.append(replace_atom(oldpath.items[1],newpath))
@@ -289,7 +507,34 @@ def library_tables(output):
     (output/'sym-lib-table').write_text(f'(sym_lib_table (version 7)\n  (lib (name "{NICK}") (type "KiCad") (uri "${{KIPRJMOD}}/01_Lib/{NICK}.kicad_sym") (options "") (descr "Project embedded symbols"))\n)\n',encoding='utf-8')
     (output/'fp-lib-table').write_text(f'(fp_lib_table (version 7)\n  (lib (name "{NICK}") (type "KiCad") (uri "${{KIPRJMOD}}/01_Lib/{NICK}.pretty") (options "") (descr "Project PCB footprints"))\n)\n',encoding='utf-8')
 
+def validate_source_footprints(pretty, nickname, board, sources):
+    """Check the source member, saved definition and every recorded board binding."""
+    board_ids = {fp.child('uuid').value(): fp.value() for fp in board}
+    seen_members = set()
+    seen_ids = set()
+    seen_instances = set()
+    for source in sources:
+        member = (source['input_relative'], source['source_name'])
+        lid = source['library_id']
+        uuids = source['board_uuids']
+        if member in seen_members or lid in seen_ids or len(uuids) != len(set(uuids)):
+            raise RuntimeError('Duplicate source footprint mapping: ' + lid)
+        if not uuids or any(board_ids.get(uuid) != lid or uuid in seen_instances for uuid in uuids):
+            raise RuntimeError('Source footprint differs from its recorded board bindings: ' + lid)
+        if not set(source['board_functional_overrides']).issubset(uuids):
+            raise RuntimeError('Unknown board footprint override: ' + lid)
+        name = source['footprint_name']
+        if lid != nickname + ':' + name or Path(name).name != name:
+            raise RuntimeError('Invalid source footprint name: ' + lid)
+        if digest(pretty / (name + '.kicad_mod')) != source['library_sha256']:
+            raise RuntimeError('Saved source footprint was changed: ' + lid)
+        seen_members.add(member)
+        seen_ids.add(lid)
+        seen_instances.update(uuids)
+
+
 def validate_layout(root,report):
+    from editor_resave import symbol_cache_signature
     root=Path(root)
     nick=report_nickname(report)
     for table, extension in (('sym-lib-table','.kicad_sym'),('fp-lib-table','.pretty')):
@@ -383,14 +628,39 @@ def validate_layout(root,report):
         reference=footprint.prop('Reference')
         if reference is not None and reference.value(2):
             ref=reference.value(2)
-            if ref in board_refs: raise RuntimeError('Duplicate PCB footprint reference: '+ref)
-            board_refs[ref]=lid
-    if used_footprints!=footprint_ids: raise RuntimeError('Project footprint library contains unused definitions')
+            board_refs.setdefault(ref,[]).append(lid)
+    validate_source_footprints(pretty, nick, board_footprints, report.get('footprint_library_sources', []))
+    cache_footprints=report.get('schematic_cache_footprints',[])
+    cache_sources={row['library_id']:row for row in cache_footprints}
+    cache_ids=set(cache_sources)
+    board_source_ids={}
+    for row in report.get('source_footprint_matches',[]):
+        for source_id in row['source_ids']:
+            if source_id in board_source_ids or row['library_id'] not in used_footprints:
+                raise RuntimeError('Invalid original library match for a board footprint: '+source_id)
+            board_source_ids[source_id]=row
+    if len(cache_ids)!=len(cache_footprints) or cache_ids&used_footprints:
+        raise RuntimeError('Import cache footprint identities overlap or duplicate PCB definitions')
+    for row in cache_footprints:
+        if row['library_id'] not in footprint_ids:
+            raise RuntimeError('Import cache footprint is absent from project library')
+        file=pretty/(row['library_id'].split(':',1)[1]+'.kicad_mod')
+        if digest(file)!=row['library_sha256']:
+            raise RuntimeError('Import cache footprint changed after native validation: '+file.name)
+    if used_footprints|cache_ids!=footprint_ids:
+        raise RuntimeError('Project footprint library contains unused definitions')
     libdoc=parse((root/'01_Lib'/(nick+'.kicad_sym')).read_text(encoding='utf-8'))
     definitions={x.value():x for x in libdoc.children('symbol')}
     if len(definitions)!=len(libdoc.children('symbol')) or len(definitions)!=report['unique_symbol_count']:
         raise RuntimeError('Unique symbol definition count mismatch')
     count=0; edges={}; seen_uuids=set(); used_definitions=set()
+    library_only_rows=report.get('library_only_schematic_instances',[])
+    expected_library_only={row['uuid']:row for row in library_only_rows}
+    if len(expected_library_only)!=len(library_only_rows):
+        raise RuntimeError('Duplicate library-only schematic mapping in report')
+    associated_units=report.get('pcb_associated_symbol_uuids',{})
+    seen_associated=collections.defaultdict(set)
+    seen_library_only=set();used_cache_ids=set()
     for f in sch:
         doc=parse(f.read_text(encoding='utf-8'))
         if doc.kind!='kicad_sch': raise RuntimeError('Invalid schematic root: '+str(f))
@@ -409,24 +679,60 @@ def validate_layout(root,report):
             edges[f.resolve()].append(child)
         if doc.child('lib_symbols') is None: raise RuntimeError('Missing embedded symbol cache: '+str(f))
         cache={x.value():x for x in doc.child('lib_symbols').children('symbol')}
+        checked_cache=set()
         for inst in doc.children('symbol'):
             lid=inst.child('lib_id').value();instance_nick,part=lid.split(':',1)
             if instance_nick!=nick or part not in definitions or lid not in cache: raise RuntimeError('Unresolved symbol '+lid)
-            cached=semantic(cache[lid]);cached[1]=part
-            if cached!=semantic(definitions[part]): raise RuntimeError('Embedded symbol differs from project library: '+lid)
+            if lid not in checked_cache:
+                cached=semantic(cache[lid]);cached[1]=part
+                if (cached!=semantic(definitions[part])
+                        and symbol_cache_signature(cache[lid],part)!=symbol_cache_signature(definitions[part],part)):
+                    raise RuntimeError('Embedded symbol differs from project library: '+lid)
+                checked_cache.add(lid)
             used_definitions.add(part)
             uuid=inst.child('uuid').value()
             if uuid in seen_uuids: raise RuntimeError('Duplicate symbol instance UUID: '+uuid)
             seen_uuids.add(uuid)
             fp=inst.prop('Footprint').value(2) if inst.prop('Footprint') else ''
             library_fp=definitions[part].prop('Footprint')
-            if (library_fp.value(2) if library_fp else '')!=fp:
+            default_fp=library_fp.value(2) if library_fp else ''
+            if (default_fp or not report.get('library_canonicalization_version')) and default_fp!=fp:
                 raise RuntimeError('Instance/library footprint mismatch: '+lid)
             if fp and fp not in footprint_ids: raise RuntimeError('Unresolved schematic footprint ID: '+fp)
             ref=inst.prop('Reference').value(2)
-            if not ref.startswith('#') and board_refs.get(ref)!=fp:
-                raise RuntimeError('Schematic/PCB footprint ID mismatch: '+ref)
+            if not ref.startswith('#'):
+                matches=board_refs.get(ref,[])
+                if ref in associated_units:
+                    if uuid in associated_units[ref]:
+                        if len(matches)!=1: raise RuntimeError('Missing unique board reference: '+ref)
+                        seen_associated[ref].add(uuid)
+                    else:
+                        matches=[]
+                if matches:
+                    if matches!=[fp]: raise RuntimeError('Schematic/PCB footprint ID mismatch: '+ref)
+                else:
+                    recorded=expected_library_only.get(uuid)
+                    if (not recorded or recorded['reference']!=ref or recorded['footprint']!=fp
+                            or recorded['file']!=f.relative_to(root).as_posix()):
+                        raise RuntimeError('Unrecorded schematic library-only mapping: '+ref)
+                    seen_library_only.add(uuid)
+                    if fp in cache_ids:
+                        source=cache_sources[fp]
+                        if (recorded.get('mapping_basis')!=source.get('source_kind','project_import_cache')
+                                or recorded['source_footprint'] not in source['source_ids']):
+                            raise RuntimeError('Schematic footprint source differs from its recorded provenance: '+ref)
+                        used_cache_ids.add(fp)
+                    elif recorded['source_footprint'] in board_source_ids:
+                        source=board_source_ids[recorded['source_footprint']]
+                        if source['library_id']!=fp or source['source_kind']!=recorded['mapping_basis']:
+                            raise RuntimeError('Schematic reference differs from the original footprint source: '+ref)
             count+=1
+    if seen_library_only!=set(expected_library_only):
+        raise RuntimeError('Library-only schematic mapping differs from report')
+    if seen_associated!={ref:set(units) for ref,units in associated_units.items()}:
+        raise RuntimeError('Schematic units for duplicate PCB associations differ from report')
+    if used_cache_ids!=cache_ids:
+        raise RuntimeError('Project import cache contains unused schematic definitions')
     if count!=report['symbol_instance_count']: raise RuntimeError('Instance count mismatch')
     if used_definitions!=set(definitions): raise RuntimeError('Project symbol library contains unused definitions')
     visited=set();active=set()
@@ -527,7 +833,10 @@ def main():
     ap.add_argument('--kicad-cli',type=Path,required=True)
     ap.add_argument('--verify-only',action='store_true')
     ap.add_argument('--library-name',type=check_nickname)
+    ap.add_argument('--source-library-dir',type=Path,help='Directory containing the original .SchLib and .PcbLib files')
+    ap.add_argument('--preserved-source-libraries',type=Path,help=argparse.SUPPRESS)
     ap.add_argument('--preserved-models',type=Path,help=argparse.SUPPRESS)
+    ap.add_argument('--preserved-editor-changes',type=Path,help=argparse.SUPPRESS)
     args=ap.parse_args();start=time.perf_counter()
     safe_tree(args.project.absolute())
     project=args.project.resolve();cli=args.kicad_cli.resolve()
@@ -544,26 +853,33 @@ def main():
             if args.verify_only:
                 raise RuntimeError('Legacy layout detected; run Setup-AD2KiCad without --verify-only to migrate')
             from migrate_v1 import migrate
-            print(json.dumps(migrate(project,cli,NICK),ensure_ascii=False,indent=2))
+            print(json.dumps(migrate(project,cli,NICK,source_library_dir=args.source_library_dir),ensure_ascii=False,indent=2))
             return
         if report.get('schema_version')!=2: raise RuntimeError('Unsupported project report schema')
         if any(Path(top['filename']).name!=top['filename'] for top in report.get('top_level_sheets',[])):
             if args.verify_only: raise RuntimeError('Native multi-top layout needs repair; rerun normal setup')
             from migrate_v1 import migrate
-            print(json.dumps(migrate(project,cli,NICK,repair_multitop_layout=True),ensure_ascii=False,indent=2))
+            print(json.dumps(migrate(project,cli,NICK,repair_multitop_layout=True,source_library_dir=args.source_library_dir),ensure_ascii=False,indent=2))
             return
         metadata=verify_output_hashes(project,report)
         filename_repairs=repair_generated_sheetfiles(project,report,args.verify_only)
         validate_layout(project,report)
-        if report_nickname(report)!=NICK:
+        rename = report_nickname(report) != NICK
+        upgrade_symbol_names = report.get('symbol_naming_version', 0) == 0
+        from migrate_v1 import library_rebuild_needed
+        upgrade_libraries = library_rebuild_needed(report, args.source_library_dir)
+        if rename:
             if args.verify_only: raise RuntimeError('Configured library name differs from requested name')
             if report_nickname(report).casefold()==NICK.casefold():
                 raise RuntimeError('Case-only library rename is unsupported on Windows; choose a distinct name')
+        if rename or ((upgrade_symbol_names or upgrade_libraries) and not args.verify_only):
             from migrate_v1 import migrate
-            print(json.dumps(migrate(project,cli,NICK),ensure_ascii=False,indent=2))
+            print(json.dumps(migrate(project,cli,NICK,source_library_dir=args.source_library_dir),ensure_ascii=False,indent=2))
             return
         print(json.dumps({'status':'already_configured_verified','elapsed_seconds':round(time.perf_counter()-start,3),
-                          'project':str(project),'library_name':NICK,'derived_project_metadata_changes':metadata,'association_filename_repairs':filename_repairs,'relocated_artifacts':artifact_moves}))
+                          'project':str(project),'library_name':NICK,'symbol_name_upgrade_available':upgrade_symbol_names,
+                          'library_upgrade_available':upgrade_libraries,
+                          'derived_project_metadata_changes':metadata,'association_filename_repairs':filename_repairs,'relocated_artifacts':artifact_moves}))
         return
     if args.verify_only: raise RuntimeError('No completed run to verify')
     schemas=list(project.glob('*.kicad_sch'));boards=list(project.glob('*.kicad_pcb'));pros=list(project.glob('*.kicad_pro'))
@@ -579,8 +895,9 @@ def main():
     input_hashes={p.name:digest(p) for p in asset_files}
     for f in asset_files: shutil.copy2(f,source/f.name)
     write_json(audit/'input_hashes.json',input_hashes)
+    original_libraries = snapshot_source_libraries(project,source,args.source_library_dir,args.preserved_source_libraries)
     tops,owners=schematic_topology(source,stem)
-    baselines={};baseline_erc=collections.Counter();xml_controls=[]
+    baselines={};baseline_erc=collections.Counter();xml_controls=[];duplicate_schematic_refs=[]
     for index,top in enumerate(tops):
         suffix='' if index==0 else '-'+str(index+1)
         baseline=audit/('baseline'+suffix+'.xml')
@@ -589,6 +906,9 @@ def main():
         run([cli,'sch','erc','--format','json','-o',erc_file,source/top['source_file']],audit/('baseline-erc'+suffix+'.log'))
         baselines[top['source_file']]=baseline
         net_signature(baseline)  # Validate before building output, including imported XML controls.
+        refs=collections.Counter(c.attrib['ref'] for c in read_netlist(baseline).findall('./components/comp'))
+        duplicate_schematic_refs.extend({'file':top['source_file'],'reference':ref,'count':count}
+                                        for ref,count in sorted(refs.items()) if count>1)
         codepoints=sorted({ord(char) for char in INVALID_XML.findall(baseline.read_text(encoding='utf-8-sig'))})
         if codepoints: xml_controls.append({'filename':top['filename'],'codepoints':codepoints,'policy':'Preserved in design and exported file; reversible parser-only encoding'})
         baseline_erc.update(erc_counts(erc_file))
@@ -596,7 +916,17 @@ def main():
     if args.preserved_models: extract_command += ['--preserved-models',args.preserved_models.resolve(strict=True)]
     run(extract_command,audit/'extract.log')
     fp_report=json.loads((audit/'footprint_map.json').read_text(encoding='utf-8'))
-    symbols=collect_symbols(source,output,fp_report,stem)
+    from schematic_footprints import extend_import_cache, pcb_associated_symbol_uuids
+    fp_report['pcb_associated_symbol_uuids']=pcb_associated_symbol_uuids(
+        source,source/boards[0].name,baselines,fp_report)
+    extend_import_cache(source,project,output/'01_Lib',fp_report,NICK,cli,
+                        preserved_models=args.preserved_models,
+                        source_libraries=source_bindings(source, original_libraries, '.pcblib'))
+    write_json(audit/'footprint_map.json',fp_report)
+    from source_symbols import prepare_symbol_sources
+    symbol_sources = prepare_symbol_sources(source_bindings(source, original_libraries, '.schlib'), cli, audit)
+    symbols=collect_symbols(source,output,fp_report,stem,source_libraries=symbol_sources,
+                            baseline_netlists=baselines)
     write_json(audit/'symbol_map.json',symbols)
     repairs=remap_pcb(source/boards[0].name,output/boards[0].name,fp_report,symbols,baselines)
     write_json(audit/'pcb_path_repairs.json',repairs)
@@ -607,20 +937,46 @@ def main():
     for entry in pro.get('sheets',[]):
         if entry and entry[0] in original_top_uuids: entry[0]=original_top_uuids[entry[0]]
     write_json(output/pros[0].name,pro)
+    editor_state_file=source/'editor-resave.json'
+    if args.preserved_editor_changes:
+        from project_resave import replay_changes
+        shutil.copy2(args.preserved_editor_changes,editor_state_file)
+        replay_changes(output,stem,json.loads(editor_state_file.read_text(encoding='utf-8')))
     library_tables(output)
     bak=output/'01_Lib'/'AD_lib_bak';bak.mkdir(exist_ok=True)
     for f in source.iterdir():
         if f.suffix.lower() in {'.schlib','.pcblib','.intlib'} or f.name in {'sym-lib-table','fp-lib-table'}: shutil.copy2(f,bak/f.name)
     report={'schema_version':2,'library_name':NICK,'layout':'root_project_with_child_sheets','root_schematic':stem+'.kicad_sch','child_schematic_count':len(schemas)-1,'project_name':stem,'schematic_count':len(schemas),'symbol_instance_count':symbols['instance_count'],'unique_symbol_count':symbols['unique_symbol_count'],'pcb_footprint_count':fp_report['pcb_footprint_count'],'unique_footprint_count':fp_report['unique_footprint_count'],'missing_3d_instances':fp_report['missing_model_count'],'models_policy':'Collect existing real models; preserve unresolved references and report missing models; never fabricate models','input_hashes':input_hashes,'run_directory':str(work.relative_to(project)).replace('\\','/'),'pcb_path_repairs':len(repairs),'instance_path_repairs':len(symbols['instance_path_repairs'])}
     report.update({'top_level_sheets':published_tops,'top_level_schematic_count':len(published_tops),'imported_xml_controls':xml_controls,
+                   'pcb_associated_symbol_uuids':fp_report.get('pcb_associated_symbol_uuids',{}),
+                   'library_only_schematic_instances':symbols['library_only_schematic_instances'],
+                   'unmatched_pcb_instances':symbols['unmatched_pcb_instances'],
+                   'duplicate_pcb_references':symbols['duplicate_pcb_references'],
+                   'duplicate_schematic_references':duplicate_schematic_refs,
+                   'schematic_cache_footprints':fp_report.get('schematic_cache_footprints',[]),
+                   'footprint_library_sources':fp_report.get('footprint_library_sources',[]),
+                   'source_footprint_matches':fp_report.get('source_footprint_matches',[]),
+                   'schematic_cache_model_reference_count':fp_report.get('schematic_cache_model_reference_count',0),
+                   'schematic_cache_missing_model_count':fp_report.get('schematic_cache_missing_model_count',0),
                    'model_assets':fp_report.get('model_assets',[]),
                    'collected_model_count':fp_report.get('collected_model_count',0),
                    'model_reference_count':fp_report.get('model_reference_count',0),
-                   'unresolved_model_references':sorted({row['original'] for fp in fp_report['footprint_map'] for row in fp.get('model_references',[]) if row['status']=='missing'})})
+                   'unresolved_model_references':sorted({row['original'] for fp in fp_report['footprint_map']+fp_report.get('schematic_cache_footprints',[])+fp_report.get('footprint_library_sources',[]) for row in fp.get('model_references',[]) if row['status']=='missing'})})
     report['child_schematic_count']=len(schemas)-len(published_tops)
     report['layout']='native_top_levels_at_root_with_hierarchical_children'
     report['artifact_directory']='_ad2kicad_work'
     report['artifact_layout_version']=1
+    report['symbol_naming_version']=1
+    if args.preserved_editor_changes:
+        report['editor_resave_sha256']=digest(editor_state_file)
+    report['library_canonicalization_version']=1
+    report['symbol_instance_sources']=dict(collections.Counter(row['symbol_source'] for row in symbols['symbol_map']))
+    report['pcb_instance_sources']=dict(collections.Counter(row.get('mapping_basis','placed_footprint')
+                                                            for row in fp_report['footprint_map']))
+    report['source_library_dir']=str(args.source_library_dir.resolve()) if args.source_library_dir else None
+    report['source_library_index_sha256']=digest(source/'ad_source_libraries'/'index.json')
+    report['external_library_hashes']={row['path'][len('external/'):]:row['sha256'] for row in original_libraries
+                                       if row['path'].startswith('external/')}
     validate_layout(output,report)
     run([sys.executable,Path(__file__).with_name('verify_native_board.py'),'--project',output,'--board',boards[0].name,'--mapping',audit/'footprint_map.json','--json',audit/'native-board.json'],audit/'native-board.log')
     report['native_board_validation']=json.loads((audit/'native-board.json').read_text(encoding='utf-8'))
@@ -661,7 +1017,10 @@ def main():
     for f in asset_files:
         if f.suffix.lower() in {'.schlib','.pcblib','.intlib'}: f.unlink()
     write_json(artifact_path(project,'AD2KICAD_MISSING_3D.json'),{'policy':report['models_policy'],'missing_models':fp_report['missing_models']})
-    write_json(artifact_path(project,'AD2KICAD_MAPPING.json'),{'symbols':symbols['symbol_map'],'footprints':fp_report['footprint_map']})
+    write_json(artifact_path(project,'AD2KICAD_MAPPING.json'),{'symbols':symbols['symbol_map'],'footprints':fp_report['footprint_map'],
+                                                          'footprint_library_sources':fp_report.get('footprint_library_sources',[]),
+                                                          'source_footprint_matches':fp_report.get('source_footprint_matches',[]),
+                                                          'schematic_cache_footprints':fp_report.get('schematic_cache_footprints',[])})
     write_json(artifact_path(project,'AD2KICAD_FOOTPRINT_VARIANTS.json'),{k:fp_report[k] for k in ('naming_policy','true_pad_variants','silkscreen_variant_groups','archived_silkscreen_variant_count','instance_library_graphics_differences','functional_mapping_mismatch_count')})
     # Some CLI operations create sidecar settings; none are allowed in 00_sheet.
     for f in (project/'00_sheet').iterdir():

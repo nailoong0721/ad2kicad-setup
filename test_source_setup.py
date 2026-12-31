@@ -1,4 +1,5 @@
 """Offline source acquisition regressions; writes stay in temporary fixtures."""
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+import environment_setup as environment
 import source_setup as setup
 
 
@@ -21,11 +23,18 @@ class SourceSetupTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.target = self.root / "chosen source"
 
-    def source_files(self, root, url=setup.MCP_URL):
+    def source_files(self, root, url=setup.MCP_URL, parser="sexp_parser.py"):
         for relative in setup.REPOSITORIES[url][1]:
             file = root / relative
             file.parent.mkdir(parents=True, exist_ok=True)
-            file.write_text("fixture\n", encoding="utf-8")
+            content = "print('{}')\n" if file.name in setup.HAPPY_ANALYZERS else "fixture\n"
+            file.write_text(content, encoding="utf-8")
+        if url == setup.HAPPY_URL and parser:
+            path = root / "skills/kicad/scripts" / parser
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.parent.name == "kicad_core":
+                (path.parent / "__init__.py").write_text("", encoding="utf-8")
+            path.write_text("def parse(text): return ['kicad_pcb', ['version', '20241229']]\n", encoding="utf-8")
 
     def archive_bytes(self, extra=None, incomplete=False):
         data = io.BytesIO()
@@ -127,7 +136,7 @@ class SourceSetupTests(unittest.TestCase):
             self.install_zip(self.archive_bytes())
         self.assertFalse(self.target.exists())
 
-    def happy_archive(self, value="../../skills/bom", include_target=True):
+    def happy_archive(self, value="../../skills/bom", include_target=True, parser="kicad_core/sexp.py"):
         data = io.BytesIO()
         prefix = "kicad-happy-" + COMMIT
         with zipfile.ZipFile(data, "w") as archive:
@@ -135,11 +144,73 @@ class SourceSetupTests(unittest.TestCase):
                 if not include_target and relative == "skills/bom/SKILL.md":
                     continue
                 archive.writestr(prefix + "/" + relative, "fixture\n")
+            if parser:
+                archive.writestr(prefix + "/skills/kicad/scripts/" + parser, "fixture\n")
             alias = zipfile.ZipInfo(prefix + "/.agents/skills/bom")
             alias.create_system = 3
             alias.external_attr = (stat.S_IFLNK | 0o777) << 16
             archive.writestr(alias, value)
         return data.getvalue()
+
+    def test_missing_both_parsers_blocks_source_publication(self):
+        with patch.object(setup.shutil, "which", return_value=None), \
+             patch.object(setup, "_latest_commit", return_value=COMMIT), \
+             patch.object(setup, "_download_archive", side_effect=self.download(self.happy_archive(parser=None))), \
+             self.assertRaisesRegex(RuntimeError, "kicad_core/sexp.py.*sexp_parser.py"):
+            setup.ensure_source(setup.HAPPY_URL, self.target)
+        self.assertFalse(self.target.exists())
+
+    def test_both_layouts_reuse_local_checkout_and_installed_parser(self):
+        for relative, module in (("sexp_parser.py", "sexp_parser"), ("kicad_core/sexp.py", "kicad_core.sexp")):
+            with self.subTest(relative=relative):
+                codex = self.root / module
+                self.source_files(codex, setup.HAPPY_URL, relative)
+                parser = codex / "skills/kicad/scripts" / relative
+                with patch.object(setup.shutil, "which", side_effect=AssertionError("unexpected download")), \
+                     patch.object(environment, "clone_if_missing", side_effect=AssertionError("unexpected repair")):
+                    self.assertFalse(setup.ensure_source(setup.HAPPY_URL, codex))
+                    result = environment.check_happy(codex, self.root, None)
+                self.assertTrue(result["reused"])
+                self.assertEqual(result["parser_module"], module)
+                self.assertEqual(Path(result["parser_path"]), parser)
+                self.assertEqual(result["parser_sha256"], hashlib.sha256(parser.read_bytes()).hexdigest())
+
+    def test_new_checkout_fills_missing_skills_without_replacing_healthy_old_core(self):
+        self.source_files(self.root, setup.HAPPY_URL)
+        for name in ("jlcpcb", "pcbway"):
+            (self.root / "skills" / name / "SKILL.md").unlink()
+        checkout = self.root / "tools/kicad-happy"
+        self.source_files(checkout, setup.HAPPY_URL, "kicad_core/sexp.py")
+        with patch.object(setup.shutil, "which", side_effect=AssertionError("unexpected download")):
+            result = environment.check_happy(self.root, self.root, None)
+        self.assertEqual(result["installed_skills"], ["jlcpcb", "pcbway"])
+        self.assertEqual(result["parser_module"], "sexp_parser")
+        self.assertFalse((self.root / "skills/kicad/scripts/kicad_core").exists())
+        for name in result["installed_skills"]:
+            self.assertTrue((self.root / "skills" / name / "SKILL.md").is_file())
+
+    def test_broken_parse_repaired_and_retested_with_new_module_despite_old_file(self):
+        self.source_files(self.root, setup.HAPPY_URL)
+        scripts = self.root / "skills/kicad/scripts"
+        (scripts / "sexp_parser.py").write_text("def parse(text): return ['kicad_pcb']\n", encoding="utf-8")
+        self.source_files(self.root / "tools/kicad-happy", setup.HAPPY_URL, "kicad_core/sexp.py")
+        with patch.object(setup.shutil, "which", side_effect=AssertionError("unexpected download")):
+            result = environment.check_happy(self.root, self.root, None)
+        self.assertIn("Invalid kicad-happy S-expression parse result", result["repair_reason"])
+        self.assertEqual(result["installed_skills"], ["kicad"])
+        self.assertEqual(result["parser_module"], "kicad_core.sexp")
+        self.assertEqual(Path(result["parser_path"]), scripts / "kicad_core/sexp.py")
+        self.assertTrue((scripts / "sexp_parser.py").is_file())
+
+    def test_broken_analyzer_in_checkout_does_not_replace_existing_core(self):
+        self.source_files(self.root, setup.HAPPY_URL, None)
+        checkout = self.root / "tools/kicad-happy"
+        self.source_files(checkout, setup.HAPPY_URL, "kicad_core/sexp.py")
+        (checkout / "skills/kicad/scripts/analyze_pcb.py").write_text("print('not JSON')\n", encoding="utf-8")
+        with patch.object(setup.shutil, "which", side_effect=AssertionError("unexpected download")), \
+             self.assertRaises(json.JSONDecodeError):
+            environment.check_happy(self.root, self.root, None)
+        self.assertFalse((self.root / "skills/kicad/scripts/kicad_core").exists())
 
     def test_upstream_skill_alias_is_omitted_and_real_skill_is_installed(self):
         with patch.object(setup.shutil, "which", return_value=None), \

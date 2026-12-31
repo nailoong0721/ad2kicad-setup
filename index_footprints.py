@@ -58,6 +58,17 @@ def build_index(project):
     for lid,refs in sorted(groups.items()):
         name=lid.split(':',1)[1]
         lines.append(f'| [{name}](../01_Lib/{nickname}.pretty/{name}.kicad_mod) | {cell(", ".join(sorted(refs)))} |')
+    cache_footprints=mapping.get('schematic_cache_footprints',[])
+    if cache_footprints:
+        lines += ['', '## Schematic-only footprints from project libraries', '',
+            'Each entry lists the source library used to resolve the schematic footprint.', '',
+            '| Footprint | Original footprint IDs | Source file | Source SHA-256 | Schematic instances |',
+            '|---|---|---|---|---|']
+        for row in sorted(cache_footprints,key=lambda item:item['library_id']):
+            library_nickname,name=row['library_id'].split(':',1)
+            instances=', '.join(sorted(item['reference']+' ('+item['file']+')' for item in row['instances']))
+            lines.append(f'| [{name}](../01_Lib/{library_nickname}.pretty/{name}.kicad_mod) | {cell(", ".join(sorted(row["source_ids"])))} | '
+                f'{cell(row["source_relative"])} | {cell(row["source_sha256"])} | {cell(instances)} |')
     data={'library_name':nickname,'standalone_pad_count':len(rows),
           'with_net':sum(bool(r['net']) for r in rows),'without_net':sum(not r['net'] for r in rows),'pads':rows}
     outputs={'AD2KICAD_FOOTPRINT_INDEX.md':'\n'.join(lines)+'\n',
